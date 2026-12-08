@@ -172,6 +172,9 @@ impl PDBFile {
         let mut atom_names = Vec::with_capacity(size);
         let mut chain_ids = Vec::with_capacity(size);
         let mut atom_ids = Vec::with_capacity(size);
+        let mut ins_codes = Vec::with_capacity(size);
+        let mut occupancies = Vec::with_capacity(size);
+        let mut b_factors = Vec::with_capacity(size);
 
         for &line_i in &atom_line_i {
             let line = &self.lines[line_i];
@@ -190,6 +193,9 @@ impl PDBFile {
 
             // Parse residue ID
             res_ids.push(parse_number::<i32>(&line[22..26])?);
+            ins_codes.push(line[26..27].chars().next().filter(|c| *c != ' '));
+            occupancies.push(line[54..60].trim().parse::<f32>().ok());
+            b_factors.push(line[60..66].trim().parse::<f32>().ok());
 
             // Parse residue name
             res_names.push(line[17..20].trim().to_string());
@@ -225,7 +231,7 @@ impl PDBFile {
         // Parse bonds if available
         let bonds = self.parse_bonds(&atom_ids)?;
         let bonds_option = if bonds.is_empty() { None } else { Some(bonds) };
-        let atom_collection = AtomCollection::new(
+        let mut atom_collection = AtomCollection::new(
             size,
             coords,
             res_ids,
@@ -235,7 +241,15 @@ impl PDBFile {
             atom_names,
             chain_ids,
             bonds_option,
-        );
+        )
+        .with_ins_codes(ins_codes);
+        // Attach a column only when every atom has a value; blank columns stay `None`.
+        if let Some(values) = occupancies.into_iter().collect::<Option<Vec<f32>>>() {
+            atom_collection = atom_collection.with_occupancy(values);
+        }
+        if let Some(values) = b_factors.into_iter().collect::<Option<Vec<f32>>>() {
+            atom_collection = atom_collection.with_b_factor(values);
+        }
         Ok(atom_collection)
     }
 
@@ -302,69 +316,15 @@ impl PDBFile {
         as_multiple_models: bool,
     ) -> Result<(), PDBError> {
         let size = atom_collection.get_size();
-        let coords = atom_collection.get_coords();
 
-        // For single model mode, just write all atoms
-        if !as_multiple_models {
-            #[allow(clippy::needless_range_loop)] // i indexes several parallel per-atom columns
-            for i in 0..size {
-                let atom_line = format!(
-                    "{:6}{:>5} {:4} {:>3} {:1}{:>4}{:1}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  ",
-                    if atom_collection.get_is_hetero(i) {
-                        "HETATM"
-                    } else {
-                        "ATOM"
-                    },
-                    i + 1, // Atom ID
-                    center_atom_name(
-                        atom_collection.get_atom_name(i),
-                        atom_collection.get_element(i)
-                    ),
-                    atom_collection.get_res_name(i),
-                    atom_collection.get_chain_id(i),
-                    atom_collection.get_res_id(i),
-                    " ", // Insertion code
-                    coords[i][0],
-                    coords[i][1],
-                    coords[i][2],
-                    1.00, // Occupancy
-                    0.00, // B-factor
-                    atom_collection.get_element(i).to_string(),
-                );
-                self.lines.push(atom_line);
-            }
-        } else {
-            // For multiple model mode, add MODEL/ENDMDL records
-            // Note: This is a simplification that assumes a single model in the AtomCollection
-            // In a real implementation, you'd need to handle multiple models in the collection
+        // Multiple-model mode wraps the single model in MODEL/ENDMDL records.
+        if as_multiple_models {
             self.lines.push(format!("MODEL {:>8}", 1));
-            #[allow(clippy::needless_range_loop)] // i indexes several parallel per-atom columns
-            for i in 0..size {
-                let atom_line = format!(
-                    "{:6}{:>5} {:4} {:>3} {:1}{:>4}{:1}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  ",
-                    if atom_collection.get_is_hetero(i) {
-                        "HETATM"
-                    } else {
-                        "ATOM"
-                    },
-                    i + 1, // Atom ID
-                    center_atom_name(
-                        atom_collection.get_atom_name(i),
-                        atom_collection.get_element(i)
-                    ),
-                    atom_collection.get_res_name(i),
-                    atom_collection.get_chain_id(i),
-                    atom_collection.get_res_id(i),
-                    " ", // Insertion code
-                    coords[i][0],
-                    coords[i][1],
-                    coords[i][2],
-                    1.00, // Occupancy
-                    0.00, // B-factor
-                    atom_collection.get_element(i).to_string(),
-                );
-                self.lines.push(atom_line);
-            }
+        }
+        for i in 0..size {
+            self.lines.push(atom_record(atom_collection, i));
+        }
+        if as_multiple_models {
             self.lines.push(String::from("ENDMDL"));
         }
 
@@ -435,6 +395,35 @@ impl PDBFile {
     }
 }
 
+/// Format atom `i` as an 80-column ATOM/HETATM record. Occupancy and B-factor fall
+/// back to 1.00 and 0.00 when the collection does not carry them.
+fn atom_record(atom_collection: &AtomCollection, i: usize) -> String {
+    let coord = atom_collection.get_coord(i);
+    format!(
+        "{:6}{:>5} {:4} {:>3} {:1}{:>4}{:1}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  ",
+        if atom_collection.get_is_hetero(i) {
+            "HETATM"
+        } else {
+            "ATOM"
+        },
+        i + 1, // Atom ID
+        center_atom_name(
+            atom_collection.get_atom_name(i),
+            atom_collection.get_element(i)
+        ),
+        atom_collection.get_res_name(i),
+        atom_collection.get_chain_id(i),
+        atom_collection.get_res_id(i),
+        atom_collection.get_ins_code(i).unwrap_or(' '),
+        coord[0],
+        coord[1],
+        coord[2],
+        atom_collection.get_occupancy(i).unwrap_or(1.0),
+        atom_collection.get_b_factor(i).unwrap_or(0.0),
+        atom_collection.get_element(i).to_string(),
+    )
+}
+
 /// Center atom name for proper PDB formatting
 /// If the element is a single character, the atom name needs to be centered differently
 #[allow(dead_code)]
@@ -493,6 +482,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "B", "C", "B", "C", "A", "B", "C"]
         );
+    }
+
+    #[test]
+    fn test_pdb_write_read_roundtrip_keeps_ins_code_occupancy_and_b_factor() {
+        // GLY 100 and GLY 100A differ only by insertion code.
+        let ac = AtomCollection::new(
+            2,
+            vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            vec![100, 100],
+            vec!["GLY".into(), "GLY".into()],
+            vec![false, false],
+            vec![Element::C, Element::C],
+            vec!["CA".into(), "CA".into()],
+            vec!["H".into(), "H".into()],
+            None,
+        )
+        .with_ins_codes(vec![None, Some('A')])
+        .with_occupancy(vec![0.5, 1.0])
+        .with_b_factor(vec![12.34, 87.65]);
+
+        let mut pdb = PDBFile::new(Vec::new()).unwrap();
+        pdb.write_atom_collection(&ac, false).unwrap();
+        let restored = pdb.parse_to_atom_collection().unwrap();
+
+        assert_eq!(restored.get_size(), 2);
+        assert_eq!(restored.iter_residues().count(), 2);
+        assert_eq!(restored.get_ins_code(0), None);
+        assert_eq!(restored.get_ins_code(1), Some('A'));
+        assert_eq!(restored.get_occupancies(), Some(&[0.5, 1.0][..]));
+        assert_eq!(restored.get_b_factors(), Some(&[12.34, 87.65][..]));
+        assert_eq!(restored.get_coord(1), &[4.0, 5.0, 6.0]);
     }
 
     // #[test]

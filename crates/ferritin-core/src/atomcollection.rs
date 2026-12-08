@@ -16,6 +16,13 @@ use compact_str::CompactString;
 use itertools::{Itertools, izip};
 use std::sync::Arc;
 
+/// Squared C–N cutoff (2.0 Å) above which consecutive residues are treated as a chain break.
+const MAX_PEPTIDE_BOND_SQ: f32 = 2.0 * 2.0;
+
+fn squared_distance(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
 /// Atom Collection
 ///
 /// The core data structure of ferritin-core.
@@ -27,6 +34,8 @@ pub struct AtomCollection {
     size: usize,
     coords: Vec<[f32; 3]>,
     res_ids: Vec<i32>,
+    // Per-atom insertion code (e.g. `Some('A')` for residue 100A); part of the residue key.
+    ins_codes: Vec<Option<char>>,
     // Residue/atom/chain names are short (≤5 chars) and highly repetitive across
     // atoms, so they are stored as `CompactString` (24 bytes, inline — no heap
     // allocation for these lengths) rather than `String` (heap alloc per atom).
@@ -89,6 +98,7 @@ impl AtomCollection {
             size,
             coords,
             res_ids,
+            ins_codes: vec![None; size],
             res_names,
             is_hetero,
             elements,
@@ -102,6 +112,27 @@ impl AtomCollection {
         };
         ac.calculate_chain_indices();
         ac
+    }
+
+    /// Attach per-atom insertion codes, so residues such as 100 and 100A stay distinct.
+    ///
+    /// # Panics
+    /// Panics if `values.len() != self.get_size()`.
+    pub fn with_ins_codes(mut self, values: Vec<Option<char>>) -> Self {
+        assert_eq!(
+            values.len(),
+            self.size,
+            "ins_codes length must equal atom count"
+        );
+        self.ins_codes = values;
+        self.residue_start_indices = None;
+        self.chain_start_indices = None;
+        self.calculate_chain_indices();
+        self
+    }
+
+    pub fn get_ins_code(&self, idx: usize) -> Option<char> {
+        self.ins_codes[idx]
     }
 
     /// Attach per-atom B-factor (crystallographic) or pLDDT confidence values.
@@ -186,9 +217,9 @@ impl AtomCollection {
         let residue_starts = self.get_residue_starts();
         let n_atoms = self.size;
         let mut bonds = Vec::new();
-        for res_i in 0..residue_starts.len() - 1 {
+        for res_i in 0..residue_starts.len() {
             let curr_start_i = residue_starts[res_i];
-            let next_start_i = residue_starts[res_i + 1];
+            let next_start_i = residue_starts.get(res_i + 1).copied().unwrap_or(n_atoms);
             if let Some(bond_dict_for_res) =
                 aa_bond_info.get(&self.res_names[curr_start_i].as_str())
             {
@@ -222,7 +253,11 @@ impl AtomCollection {
             let next_end_i = residue_starts.get(res_i + 2).copied().unwrap_or(n_atoms);
             let c_idx = (curr_start_i..next_start_i).find(|&i| self.atom_names[i] == "C");
             let n_idx = (next_start_i..next_end_i).find(|&i| self.atom_names[i] == "N");
-            if let (Some(c), Some(n)) = (c_idx, n_idx) {
+            // Without label_seq_id, a chain break (unmodeled residues) is only visible as a
+            // C–N distance far beyond a peptide bond (~1.33 Å).
+            if let (Some(c), Some(n)) = (c_idx, n_idx)
+                && squared_distance(&self.coords[c], &self.coords[n]) <= MAX_PEPTIDE_BOND_SQ
+            {
                 bonds.push(Bond::new(c as i32, n as i32, BondOrder::Single));
             }
         }
@@ -273,18 +308,15 @@ impl AtomCollection {
         let mut starts = vec![0];
 
         starts.extend(
-            izip!(&self.res_ids, &self.res_names, &self.chain_ids)
-                .tuple_windows()
-                .enumerate()
-                .filter_map(
-                    |(i, ((res_id1, name1, chain1), (res_id2, name2, chain2)))| {
-                        if res_id1 != res_id2 || name1 != name2 || chain1 != chain2 {
-                            Some(i + 1)
-                        } else {
-                            None
-                        }
-                    },
-                ),
+            izip!(
+                &self.res_ids,
+                &self.ins_codes,
+                &self.res_names,
+                &self.chain_ids
+            )
+            .tuple_windows()
+            .enumerate()
+            .filter_map(|(i, (prev, next))| (prev != next).then_some(i + 1)),
         );
         starts
     }
@@ -373,7 +405,8 @@ impl AtomCollection {
 
         let mut filtered = AtomCollection::from_compact(
             next, coords, res_ids, res_names, is_hetero, elements, atom_names, chain_ids, bonds,
-        );
+        )
+        .with_ins_codes(selected.iter().map(|&i| self.ins_codes[i]).collect());
         if let Some(values) = &self.b_factor {
             filtered.b_factor = Some(selected.iter().map(|&i| values[i]).collect());
         }
@@ -511,7 +544,7 @@ impl AtomCollection {
             let res_id = self.res_ids[start];
             label_seq_id.push(res_id);
             auth_seq_id.push(res_id);
-            ins_code.push(None);
+            ins_code.push(self.ins_codes[start]);
             group.push(if self.is_hetero[start] {
                 ResidueGroup::NonPolymer
             } else {
@@ -567,7 +600,16 @@ impl AtomCollection {
             .collect();
         let residue_to_chain = Segmentation::from_offsets(residue_offsets);
 
-        let bonds = Bonds::from_unsorted(vec![], vec![], vec![], n_atoms);
+        let (atom_a, atom_b, order) = self
+            .bonds
+            .iter()
+            .flatten()
+            .map(|bond| {
+                let (a, b) = bond.get_atom_indices();
+                (a as u32, b as u32, bond.get_order() as u8)
+            })
+            .multiunzip();
+        let bonds = Bonds::from_unsorted(atom_a, atom_b, order, n_atoms);
 
         let hierarchy = Arc::new(AtomicHierarchy {
             atoms,
@@ -609,6 +651,7 @@ impl From<&Model> for AtomCollection {
             .collect();
 
         let mut res_ids = Vec::with_capacity(n_atoms);
+        let mut ins_codes = Vec::with_capacity(n_atoms);
         let mut res_names = Vec::with_capacity(n_atoms);
         let mut is_hetero = Vec::with_capacity(n_atoms);
         let mut chain_ids = Vec::with_capacity(n_atoms);
@@ -618,6 +661,7 @@ impl From<&Model> for AtomCollection {
             let chain_idx = hierarchy.chain_of_residue(res_idx);
 
             res_ids.push(hierarchy.residues.auth_seq_id[res_idx]);
+            ins_codes.push(hierarchy.residues.ins_code[res_idx]);
             res_names.push(CompactString::new(&hierarchy.residues.comp_id[res_idx]));
             is_hetero.push(hierarchy.residues.group[res_idx] == ResidueGroup::NonPolymer);
             chain_ids.push(CompactString::new(
@@ -634,9 +678,18 @@ impl From<&Model> for AtomCollection {
             .map(CompactString::new)
             .collect();
 
+        // Empty model bonds stay `None` so `connect_via_residue_names` can still infer them.
+        let model_bonds = &hierarchy.bonds;
+        let bonds = (!model_bonds.is_empty()).then(|| {
+            izip!(&model_bonds.atom_a, &model_bonds.atom_b, &model_bonds.order)
+                .map(|(&a, &b, &order)| Bond::new(a as i32, b as i32, order as i32))
+                .collect()
+        });
+
         let mut ac = AtomCollection::from_compact(
-            n_atoms, coords, res_ids, res_names, is_hetero, elements, atom_names, chain_ids, None,
-        );
+            n_atoms, coords, res_ids, res_names, is_hetero, elements, atom_names, chain_ids, bonds,
+        )
+        .with_ins_codes(ins_codes);
 
         // Predicted structures (AlphaFold/ESM3) carry per-atom confidence rather than a
         // crystallographic B-factor; viz themes read both from the same slot, so prefer
@@ -885,6 +938,111 @@ mod tests {
             chain_ids,
             Some(bonds),
         )
+    }
+
+    #[test]
+    fn test_insertion_code_separates_residues_through_model_roundtrip() {
+        // Kabat-style numbering: GLY 100, GLY 100A, GLY 100B share auth_seq_id and name.
+        let ac = AtomCollection::new(
+            6,
+            vec![[0.0; 3]; 6],
+            vec![100; 6],
+            vec!["GLY".into(); 6],
+            vec![false; 6],
+            vec![
+                Element::N,
+                Element::C,
+                Element::N,
+                Element::C,
+                Element::N,
+                Element::C,
+            ],
+            ["N", "CA", "N", "CA", "N", "CA"].map(String::from).to_vec(),
+            vec!["H".into(); 6],
+            None,
+        )
+        .with_ins_codes(vec![None, None, Some('A'), Some('A'), Some('B'), Some('B')]);
+        assert_eq!(ac.iter_residues().count(), 3);
+
+        let model = ac.to_model();
+        assert_eq!(model.n_residues(), 3);
+        assert_eq!(
+            model.hierarchy.residues.ins_code,
+            [None, Some('A'), Some('B')]
+        );
+
+        let restored = AtomCollection::from(&model);
+        assert_eq!(restored.iter_residues().count(), 3);
+        assert_eq!(
+            restored
+                .filter(&[false, false, true, true, true, true])
+                .iter_residues()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_connect_via_residue_names_last_residue_and_chain_break() {
+        // GLY 1 and 2 are peptide-bonded (C–N 1.33 Å); GLY 3 sits across a chain break.
+        let coords = vec![
+            [0.0, 0.0, 0.0],
+            [1.4, 0.0, 0.0],
+            [2.0, 1.3, 0.0],
+            [3.3, 1.3, 0.0],
+            [4.0, 2.5, 0.0],
+            [5.4, 2.5, 0.0],
+            [20.0, 0.0, 0.0],
+            [21.4, 0.0, 0.0],
+            [22.0, 1.3, 0.0],
+        ];
+        let names = ["N", "CA", "C"];
+        let mut ac = AtomCollection::new(
+            9,
+            coords,
+            vec![1, 1, 1, 2, 2, 2, 3, 3, 3],
+            vec!["GLY".into(); 9],
+            vec![false; 9],
+            (0..9)
+                .map(|i| if i % 3 == 0 { Element::N } else { Element::C })
+                .collect(),
+            (0..9).map(|i| names[i % 3].to_string()).collect(),
+            vec!["A".into(); 9],
+            None,
+        );
+        ac.connect_via_residue_names();
+        let pairs: Vec<(i32, i32)> = ac
+            .get_bonds()
+            .unwrap()
+            .iter()
+            .map(|bond| {
+                let (a, b) = bond.get_atom_indices();
+                (a.min(b), a.max(b))
+            })
+            .collect();
+        for (n, ca, c) in [(0, 1, 2), (3, 4, 5), (6, 7, 8)] {
+            assert!(
+                pairs.contains(&(n, ca)),
+                "missing N-CA in residue at {n}: {pairs:?}"
+            );
+            assert!(
+                pairs.contains(&(ca, c)),
+                "missing CA-C in residue at {n}: {pairs:?}"
+            );
+        }
+        assert!(
+            pairs.contains(&(2, 3)),
+            "missing GLY1-GLY2 peptide bond: {pairs:?}"
+        );
+        assert!(
+            !pairs.contains(&(5, 6)),
+            "bonded across chain break: {pairs:?}"
+        );
+
+        let model = ac.to_model();
+        assert_eq!(model.hierarchy.bonds.len(), pairs.len());
+        let restored = AtomCollection::from(&model);
+        assert_eq!(restored.get_bonds().map(Vec::len), Some(pairs.len()));
     }
 
     #[test]

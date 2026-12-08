@@ -383,6 +383,8 @@ impl CIFFile {
             .get_column_index("type_symbol")
             .ok_or_else(|| CIFError::InvalidFile("Missing element column".to_string()))?;
         let group_pdb_col = atom_category.get_column_index("group_PDB");
+        let ins_code_col = atom_category.get_column_index("pdbx_PDB_ins_code");
+        let mut ins_codes = Vec::with_capacity(size);
 
         // Parse data rows
         for row in &atom_category.data {
@@ -417,6 +419,12 @@ impl CIFFile {
                 CIFError::InvalidFile(format!("Invalid residue ID: {}", row[res_id_col]))
             })?;
             res_ids.push(res_id);
+            ins_codes.push(
+                ins_code_col
+                    .and_then(|col| row.get(col))
+                    .filter(|val| !matches!(val.as_str(), "?" | "." | ""))
+                    .and_then(|val| val.chars().next()),
+            );
 
             // Parse residue name
             res_names.push(row[res_name_col].as_str().to_owned());
@@ -470,7 +478,8 @@ impl CIFFile {
             atom_names,
             chain_ids,
             bonds_option,
-        );
+        )
+        .with_ins_codes(ins_codes);
 
         Ok(atom_collection)
     }
@@ -1973,6 +1982,38 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("does not match"));
+    }
+
+    #[test]
+    fn test_cif_peptide_bonds_skip_label_seq_gap() {
+        // GLY 1 and 2 are sequence-adjacent; GLY 4 follows an unmodeled residue 3.
+        let content = atom_site_cif(
+            "ATOM 1 N N N GLY GLY A A 1 1 1 . 0.0 0.0 0.0 1.0 10.0 1\n\
+             ATOM 2 C CA CA GLY GLY A A 1 1 1 . 1.4 0.0 0.0 1.0 10.0 1\n\
+             ATOM 3 C C C GLY GLY A A 1 1 1 . 2.0 1.3 0.0 1.0 10.0 1\n\
+             ATOM 4 N N N GLY GLY A A 1 2 2 . 3.3 1.3 0.0 1.0 10.0 1\n\
+             ATOM 5 C CA CA GLY GLY A A 1 2 2 . 4.0 2.5 0.0 1.0 10.0 1\n\
+             ATOM 6 C C C GLY GLY A A 1 2 2 . 5.4 2.5 0.0 1.0 10.0 1\n\
+             ATOM 7 N N N GLY GLY A A 1 4 4 . 6.0 3.7 0.0 1.0 10.0 1\n\
+             ATOM 8 C CA CA GLY GLY A A 1 4 4 . 7.4 3.7 0.0 1.0 10.0 1\n\
+             ATOM 9 C C C GLY GLY A A 1 4 4 . 8.0 5.0 0.0 1.0 10.0 1",
+        );
+        let model = CIFFile::new(content).unwrap().parse_to_model().unwrap();
+        let bonds = &model.hierarchy.bonds;
+        let pairs: Vec<(u32, u32)> = bonds
+            .atom_a
+            .iter()
+            .copied()
+            .zip(bonds.atom_b.iter().copied())
+            .collect();
+        assert!(
+            pairs.contains(&(2, 3)),
+            "GLY1 C -> GLY2 N should be bonded: {pairs:?}"
+        );
+        assert!(
+            !pairs.contains(&(5, 6)),
+            "GLY2 C -> GLY4 N spans a chain break: {pairs:?}"
+        );
     }
 
     #[test]

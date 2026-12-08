@@ -3,7 +3,7 @@
 //! After construction via [`Bonds::from_unsorted`], bonds are sorted by `atom_a`
 //! and `atom_bond_starts` provides O(1) access to all bonds for a given atom.
 
-use super::tables::{AtomsTable, ResidueGroup, ResiduesTable};
+use super::tables::{AtomsTable, MISSING_SEQ_ID, ResidueGroup, ResiduesTable};
 use crate::data::Segmentation;
 use crate::info::constants::get_bonds_canonical20;
 
@@ -166,6 +166,15 @@ pub(crate) fn infer_bonds_from_residue_templates(
             continue;
         }
         if residue_to_chain.segment_of(res_idx) != residue_to_chain.segment_of(next_idx) {
+            continue;
+        }
+        // label_seq_id numbers the full entity sequence, so a jump marks unmodeled
+        // residues (a chain break). Missing IDs give no evidence either way.
+        let (curr_seq, next_seq) = (
+            residues.label_seq_id[res_idx],
+            residues.label_seq_id[next_idx],
+        );
+        if curr_seq != MISSING_SEQ_ID && next_seq != MISSING_SEQ_ID && next_seq != curr_seq + 1 {
             continue;
         }
         let curr_range = atom_to_residue.segment(res_idx);
