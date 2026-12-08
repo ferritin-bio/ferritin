@@ -25,13 +25,24 @@ impl<'a> Iterator for OrderedSetIter<'a> {
 ///
 /// The `Interval` variant provides O(1) membership tests for contiguous ranges.
 /// The `Sorted` variant provides O(log n) membership tests for arbitrary selections.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares membership, so `Interval { start: 2, end: 4 }` equals
+/// `Sorted([2, 3])`.
+#[derive(Clone, Debug)]
 pub enum OrderedSet {
     /// Contiguous range [start, end) — O(1) membership test
     Interval { start: u32, end: u32 },
     /// Sorted unique indices — O(log n) membership test
     Sorted(Arc<[u32]>),
 }
+
+impl PartialEq for OrderedSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for OrderedSet {}
 
 impl OrderedSet {
     /// Create a contiguous interval [start, end).
@@ -102,9 +113,24 @@ impl OrderedSet {
 
     /// Compute the union of this set and `other`.
     ///
-    /// Uses a merge-style algorithm on two sorted iterators — O(n + m).
-    /// Returns an `OrderedSet::Sorted`.
+    /// Overlapping or adjacent intervals stay an `Interval` in O(1); otherwise uses
+    /// a merge-style algorithm on two sorted iterators — O(n + m).
     pub fn union(&self, other: &Self) -> Self {
+        if let (
+            OrderedSet::Interval { start: s1, end: e1 },
+            OrderedSet::Interval { start: s2, end: e2 },
+        ) = (self, other)
+        {
+            if s1 == e1 {
+                return other.clone();
+            }
+            if s2 == e2 {
+                return self.clone();
+            }
+            if s1 <= e2 && s2 <= e1 {
+                return OrderedSet::interval(*s1.min(s2), *e1.max(e2));
+            }
+        }
         let mut result = Vec::with_capacity(self.len() + other.len());
         let mut left = self.iter().peekable();
         let mut right = other.iter().peekable();
@@ -142,9 +168,17 @@ impl OrderedSet {
 
     /// Compute the intersection of this set and `other`.
     ///
-    /// Uses a merge-style algorithm — O(n + m).
-    /// Returns an `OrderedSet::Sorted`.
+    /// Two intervals intersect to an `Interval` in O(1); otherwise uses a
+    /// merge-style algorithm — O(n + m).
     pub fn intersection(&self, other: &Self) -> Self {
+        if let (
+            OrderedSet::Interval { start: s1, end: e1 },
+            OrderedSet::Interval { start: s2, end: e2 },
+        ) = (self, other)
+        {
+            let start = *s1.max(s2);
+            return OrderedSet::interval(start, start.max(*e1.min(e2)));
+        }
         let mut result = Vec::new();
         let mut left = self.iter().peekable();
         let mut right = other.iter().peekable();
@@ -318,6 +352,51 @@ mod tests {
         let b = OrderedSet::from_sorted(vec![2, 3, 4]);
         let result = a.union(&b);
         assert_eq!(result, OrderedSet::from_sorted(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn test_equality_compares_membership_across_variants() {
+        assert_eq!(
+            OrderedSet::interval(2, 4),
+            OrderedSet::from_sorted(vec![2, 3])
+        );
+        assert_ne!(
+            OrderedSet::interval(2, 5),
+            OrderedSet::from_sorted(vec![2, 3])
+        );
+        assert_ne!(
+            OrderedSet::interval(2, 4),
+            OrderedSet::from_sorted(vec![2, 4])
+        );
+        assert_eq!(OrderedSet::interval(7, 7), OrderedSet::from_sorted(vec![]));
+    }
+
+    #[test]
+    fn test_interval_set_algebra_stays_interval() {
+        let i = |s, e| OrderedSet::interval(s, e);
+        let is_interval = |s: &OrderedSet| matches!(s, OrderedSet::Interval { .. });
+        // Overlapping, adjacent, and nested unions.
+        for (a, b, expected) in [
+            (i(0, 5), i(3, 9), i(0, 9)),
+            (i(3, 9), i(0, 5), i(0, 9)),
+            (i(0, 5), i(5, 8), i(0, 8)),
+            (i(0, 10), i(2, 4), i(0, 10)),
+            (i(4, 4), i(6, 9), i(6, 9)),
+        ] {
+            let u = a.union(&b);
+            assert!(is_interval(&u), "{a:?} ∪ {b:?} = {u:?}");
+            assert_eq!(u, expected);
+        }
+        // Disjoint intervals with a gap must not swallow the gap.
+        assert_eq!(
+            i(0, 2).union(&i(4, 6)),
+            OrderedSet::from_sorted(vec![0, 1, 4, 5])
+        );
+        // Intersections, including disjoint ones.
+        assert_eq!(i(0, 5).intersection(&i(3, 9)), i(3, 5));
+        assert!(is_interval(&i(0, 5).intersection(&i(3, 9))));
+        assert!(i(0, 2).intersection(&i(4, 6)).is_empty());
+        assert!(i(4, 6).intersection(&i(0, 2)).is_empty());
     }
 
     #[test]
