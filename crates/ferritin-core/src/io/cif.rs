@@ -111,212 +111,99 @@ impl CIFFile {
         Self::new(content)
     }
 
-    /// Parse the raw content into structured data blocks
+    /// Parse the raw content into structured data blocks.
+    ///
+    /// Loop rows may span lines, and a category ends at the next tag of another
+    /// category, `loop_`, or `data_`; `#` separators are optional comments.
     pub(crate) fn parse_content(&mut self) -> Result<(), CIFError> {
-        let mut current_data_block: Option<CIFDataBlock> = None;
-        let mut current_category: Option<CIFCategory> = None;
-        let mut in_loop = false;
-        let mut loop_columns: Vec<String> = Vec::new();
-        let mut loop_data: Vec<Vec<CompactString>> = Vec::new();
-        let mut current_loop_row: Vec<CompactString> = Vec::new();
+        let mut blocks: Vec<CIFDataBlock> = Vec::new();
+        // Open loop: category, column names, completed rows, partial row.
+        let mut open_loop: Option<CIFCategory> = None;
+        let mut row: Vec<CompactString> = Vec::new();
+        let mut reading_loop_tags = false;
+        let mut pending_tag: Option<(String, String)> = None;
 
-        let lines: Vec<&str> = self.raw_content.lines().collect();
-        let mut i = 0;
-
-        while i < lines.len() {
-            let line = lines[i].trim();
-
-            // A CIF `#` terminates the current loop/category.
-            if line == "#" {
-                if let Some(mut category) = current_category.take() {
-                    if in_loop && !loop_data.is_empty() {
-                        category.columns = std::mem::take(&mut loop_columns);
-                        category.data = std::mem::take(&mut loop_data);
-                    }
-                    if let Some(block) = &mut current_data_block {
-                        block.categories.insert(category.name.clone(), category);
-                    }
-                }
-                in_loop = false;
-                loop_columns.clear();
-                loop_data.clear();
-                current_loop_row.clear();
-                i += 1;
-                continue;
+        fn finish_loop(
+            open_loop: &mut Option<CIFCategory>,
+            row: &[CompactString],
+            blocks: &mut [CIFDataBlock],
+        ) -> Result<(), CIFError> {
+            let Some(category) = open_loop.take() else {
+                return Ok(());
+            };
+            if !row.is_empty() {
+                return Err(CIFError::InvalidFile(format!(
+                    "loop _{} ends with a partial row of {} of {} values",
+                    category.name,
+                    row.len(),
+                    category.columns.len()
+                )));
             }
-
-            // Skip comments and empty lines
-            if line.starts_with('#') || line.is_empty() {
-                i += 1;
-                continue;
-            }
-
-            // Handle data block
-            if line.starts_with("data_") {
-                // Save previous data block if it exists
-                if let Some(block) = current_data_block.take() {
-                    self.data_blocks.push(block);
-                }
-                // Create new data block
-                current_data_block = Some(CIFDataBlock {
-                    _name: line.strip_prefix("data_").unwrap_or(line).to_string(),
-                    categories: HashMap::new(),
-                });
-                in_loop = false;
-                i += 1;
-                continue;
-            }
-
-            // Handle loop
-            if line.starts_with("loop_") {
-                // Finish previous category if needed
-                if let Some(mut category) = current_category.take() {
-                    if in_loop && !loop_data.is_empty() {
-                        category.columns = std::mem::take(&mut loop_columns);
-                        category.data = std::mem::take(&mut loop_data);
-                    }
-                    if let Some(block) = &mut current_data_block {
-                        block.categories.insert(category.name.clone(), category);
-                    }
-                }
-                in_loop = true;
-                loop_columns = Vec::new();
-                loop_data = Vec::new();
-                current_loop_row = Vec::new();
-                i += 1;
-                continue;
-            }
-
-            // Handle loop column definitions (starting with underscore)
-            if line.starts_with('_') {
-                let mut tag_and_value = line.splitn(2, char::is_whitespace);
-                let tag = tag_and_value.next().unwrap_or(line);
-                let inline_value = tag_and_value
-                    .next()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty());
-                let parts: Vec<&str> = tag.splitn(2, '.').collect();
-                if parts.len() < 2 {
-                    return Err(CIFError::InvalidFile(format!(
-                        "Invalid column definition: {}",
-                        line
-                    )));
-                }
-                let category_name = parts[0][1..].to_string(); // Remove the leading underscore
-                let column_name = parts[1].trim().to_string();
-                if in_loop {
-                    // In loop context, collect column names
-                    if current_category.is_none() {
-                        current_category = Some(CIFCategory::new(category_name));
-                    }
-                    loop_columns.push(column_name);
-                } else {
-                    // Not in loop context, it's a single value
-                    let value = if let Some(value) = inline_value {
-                        clean_cif_value(value)
-                    } else if i + 1 < lines.len() {
-                        let next_line = lines[i + 1].trim();
-                        if !next_line.starts_with('_')
-                            && !next_line.starts_with("loop_")
-                            && !next_line.starts_with("data_")
-                        {
-                            i += 1; // Skip the value line next iteration
-                            clean_cif_value(next_line)
-                        } else {
-                            CompactString::default() // No value
-                        }
-                    } else {
-                        CompactString::default() // No value
-                    };
-
-                    // Create or get category
-                    if current_category.is_none()
-                        || current_category.as_ref().unwrap().name != category_name
-                    {
-                        if let Some(category) = current_category.take()
-                            && let Some(block) = &mut current_data_block
-                        {
-                            block.categories.insert(category.name.clone(), category);
-                        }
-                        current_category = Some(CIFCategory::new(category_name));
-                    }
-
-                    let category = current_category.as_mut().unwrap();
-                    category.columns.push(column_name);
-                    category.data.push(vec![value]);
-                }
-
-                i += 1;
-                continue;
-            }
-
-            // Handle data rows in a loop
-            if in_loop && !loop_columns.is_empty() {
-                // Parse the line into values
-                let mut values = Vec::new();
-                let mut j = 0;
-
-                while j < line.len() {
-                    let c = line.chars().nth(j).unwrap();
-
-                    if c.is_whitespace() {
-                        j += 1;
-                        continue;
-                    }
-
-                    if c == '\'' || c == '"' {
-                        // Quoted value
-                        let quote = c;
-                        let start = j + 1;
-                        j += 1;
-
-                        while j < line.len() && line.chars().nth(j).unwrap() != quote {
-                            j += 1;
-                        }
-
-                        let end = j;
-                        values.push(CompactString::new(&line[start..end]));
-                        j += 1; // Skip closing quote
-                    } else {
-                        // Unquoted value
-                        let start = j;
-                        while j < line.len() && !line.chars().nth(j).unwrap().is_whitespace() {
-                            j += 1;
-                        }
-                        let end = j;
-                        values.push(clean_cif_value(&line[start..end]));
-                    }
-                }
-
-                // Add values to current row
-                current_loop_row.extend(values);
-
-                // Check if we have a complete row
-                if current_loop_row.len() >= loop_columns.len() {
-                    let remainder = current_loop_row.split_off(loop_columns.len());
-                    loop_data.push(std::mem::replace(&mut current_loop_row, remainder));
-                }
-            }
-
-            i += 1;
-        }
-
-        // Finish any pending category
-        if let Some(mut category) = current_category.take() {
-            if in_loop && !loop_data.is_empty() {
-                category.columns = loop_columns;
-                category.data = loop_data;
-            }
-            if let Some(block) = &mut current_data_block {
+            if !category.data.is_empty()
+                && let Some(block) = blocks.last_mut()
+            {
                 block.categories.insert(category.name.clone(), category);
             }
+            Ok(())
         }
 
-        // Add last data block
-        if let Some(block) = current_data_block {
-            self.data_blocks.push(block);
+        for token in tokenize(&self.raw_content)? {
+            match token {
+                Token::Data(name) => {
+                    finish_loop(&mut open_loop, &row, &mut blocks)?;
+                    pending_tag = None;
+                    blocks.push(CIFDataBlock {
+                        _name: name.to_string(),
+                        categories: HashMap::new(),
+                    });
+                }
+                Token::Loop => {
+                    finish_loop(&mut open_loop, &row, &mut blocks)?;
+                    open_loop = Some(CIFCategory::new(String::new()));
+                    reading_loop_tags = true;
+                }
+                Token::Tag(tag) => {
+                    let (category_name, column_name) =
+                        tag[1..].split_once('.').ok_or_else(|| {
+                            CIFError::InvalidFile(format!("Invalid column definition: {tag}"))
+                        })?;
+                    match open_loop.as_mut() {
+                        Some(category) if reading_loop_tags => {
+                            if category.columns.is_empty() {
+                                category.name = category_name.to_string();
+                            }
+                            category.columns.push(column_name.to_string());
+                        }
+                        _ => {
+                            finish_loop(&mut open_loop, &row, &mut blocks)?;
+                            pending_tag =
+                                Some((category_name.to_string(), column_name.to_string()));
+                        }
+                    }
+                }
+                Token::Value(value) => {
+                    if let Some((category_name, column_name)) = pending_tag.take() {
+                        // Scalar categories store one single-value row per column.
+                        if let Some(block) = blocks.last_mut() {
+                            let category = block
+                                .categories
+                                .entry(category_name.clone())
+                                .or_insert_with(|| CIFCategory::new(category_name));
+                            category.columns.push(column_name);
+                            category.data.push(vec![value]);
+                        }
+                    } else if let Some(category) = open_loop.as_mut() {
+                        reading_loop_tags = false;
+                        row.push(value);
+                        if row.len() == category.columns.len() {
+                            category.data.push(std::mem::take(&mut row));
+                        }
+                    }
+                }
+            }
         }
-
+        finish_loop(&mut open_loop, &row, &mut blocks)?;
+        self.data_blocks = blocks;
         Ok(())
     }
 
@@ -385,6 +272,12 @@ impl CIFFile {
         let group_pdb_col = atom_category.get_column_index("group_PDB");
         let ins_code_col = atom_category.get_column_index("pdbx_PDB_ins_code");
         let mut ins_codes = Vec::with_capacity(size);
+        let alt_loc_col = atom_category.get_column_index("label_alt_id");
+        let mut alt_locs = Vec::with_capacity(size);
+        let occupancy_col = atom_category.get_column_index("occupancy");
+        let b_iso_col = atom_category.get_column_index("B_iso_or_equiv");
+        let mut occupancies = Vec::with_capacity(size);
+        let mut b_factors = Vec::with_capacity(size);
 
         // Parse data rows
         for row in &atom_category.data {
@@ -425,6 +318,17 @@ impl CIFFile {
                     .filter(|val| !matches!(val.as_str(), "?" | "." | ""))
                     .and_then(|val| val.chars().next()),
             );
+            alt_locs.push(
+                alt_loc_col
+                    .and_then(|col| row.get(col))
+                    .and_then(|val| val.chars().next()),
+            );
+            let number = |col: Option<usize>| {
+                col.and_then(|col| row.get(col))
+                    .and_then(|val| val.parse::<f32>().ok())
+            };
+            occupancies.push(number(occupancy_col));
+            b_factors.push(number(b_iso_col));
 
             // Parse residue name
             res_names.push(row[res_name_col].as_str().to_owned());
@@ -468,7 +372,7 @@ impl CIFFile {
         let bonds = self.parse_bonds(&atom_ids)?;
         let bonds_option = if bonds.is_empty() { None } else { Some(bonds) };
 
-        let atom_collection = AtomCollection::new(
+        let mut atom_collection = AtomCollection::new(
             size,
             coords,
             res_ids,
@@ -479,7 +383,15 @@ impl CIFFile {
             chain_ids,
             bonds_option,
         )
-        .with_ins_codes(ins_codes);
+        .with_ins_codes(ins_codes)
+        .with_alt_locs(alt_locs);
+        // Attach a column only when every atom has a value, as the PDB reader does.
+        if let Some(values) = occupancies.into_iter().collect::<Option<Vec<f32>>>() {
+            atom_collection = atom_collection.with_occupancy(values);
+        }
+        if let Some(values) = b_factors.into_iter().collect::<Option<Vec<f32>>>() {
+            atom_collection = atom_collection.with_b_factor(values);
+        }
 
         Ok(atom_collection)
     }
@@ -1807,23 +1719,87 @@ fn parse_symmetry_data(block: &CIFDataBlock) -> Result<SymmetryData, CIFError> {
     })
 }
 
-/// Clean a CIF value (remove quotes, handle special values)
-fn clean_cif_value(value: &str) -> CompactString {
-    let value = value.trim();
+/// One lexical CIF token.
+#[derive(Debug, PartialEq)]
+enum Token<'a> {
+    /// `data_<name>` block header.
+    Data(&'a str),
+    /// `loop_` keyword.
+    Loop,
+    /// `_category.column` tag.
+    Tag(&'a str),
+    /// A value. Unquoted `.` and `?` (inapplicable/unknown) become empty.
+    Value(CompactString),
+}
 
-    // Handle quoted values
-    if (value.starts_with('\'') && value.ends_with('\''))
-        || (value.starts_with('"') && value.ends_with('"'))
-    {
-        return CompactString::new(&value[1..value.len() - 1]);
+/// Split CIF content into tokens.
+///
+/// Handles `;`-delimited multi-line text fields, `#` comments, and CIF quoting,
+/// where a quote only closes a value when followed by whitespace, so `'N1'C'`
+/// is the single value `N1'C`.
+fn tokenize(content: &str) -> Result<Vec<Token<'_>>, CIFError> {
+    let mut tokens = Vec::new();
+    let mut lines = content.lines();
+    while let Some(line) = lines.next() {
+        if let Some(first) = line.strip_prefix(';') {
+            let mut text = first.to_string();
+            loop {
+                let next = lines.next().ok_or_else(|| {
+                    CIFError::InvalidFile("unterminated ';' text field".to_string())
+                })?;
+                if next.starts_with(';') {
+                    break;
+                }
+                text.push('\n');
+                text.push_str(next);
+            }
+            tokens.push(Token::Value(CompactString::from(text.trim_end())));
+            continue;
+        }
+
+        let mut rest = line;
+        loop {
+            rest = rest.trim_start();
+            let Some(first) = rest.chars().next() else {
+                break;
+            };
+            if first == '#' {
+                break;
+            }
+            if first == '\'' || first == '"' {
+                // The closing quote is the first matching quote followed by
+                // whitespace or the end of the line.
+                let body = &rest[1..];
+                let close = body
+                    .char_indices()
+                    .find(|&(i, c)| {
+                        c == first && body[i + 1..].chars().next().is_none_or(char::is_whitespace)
+                    })
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| {
+                        CIFError::InvalidFile(format!("unterminated quoted value: {line}"))
+                    })?;
+                tokens.push(Token::Value(CompactString::from(&body[..close])));
+                rest = &body[close + 1..];
+                continue;
+            }
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let word = &rest[..end];
+            rest = &rest[end..];
+            tokens.push(if word.starts_with('_') {
+                Token::Tag(word)
+            } else if word.eq_ignore_ascii_case("loop_") {
+                Token::Loop
+            } else if word.len() >= 5 && word[..5].eq_ignore_ascii_case("data_") {
+                Token::Data(&word[5..])
+            } else if word == "." || word == "?" {
+                Token::Value(CompactString::default())
+            } else {
+                Token::Value(CompactString::from(word))
+            });
+        }
     }
-
-    // Handle special values
-    if value == "." || value == "?" {
-        return CompactString::default();
-    }
-
-    CompactString::new(value)
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -2014,6 +1990,49 @@ mod tests {
             !pairs.contains(&(5, 6)),
             "GLY2 C -> GLY4 N spans a chain break: {pairs:?}"
         );
+    }
+
+    #[test]
+    fn test_cif_tokenizer_text_fields_quotes_and_optional_separators() {
+        // A looped text field, an embedded quote, non-ASCII text, and a scalar
+        // category that follows a loop with no `#` separator.
+        let cif = CIFFile::new(
+            "data_x\nloop_\n_citation.id\n_citation.title\n_citation.page\n\
+             1\n;First line\nsecond line\n;\n10\n\
+             2 'Müller's N1'C' 20\n\
+             _cell.length_a 12.5\n_cell.length_b\n;b\n;\n"
+                .to_string(),
+        )
+        .unwrap();
+        let block = &cif.data_blocks[0];
+        let citation = &block.categories["citation"];
+        assert_eq!(citation.data.len(), 2);
+        assert_eq!(citation.data[0][1], "First line\nsecond line");
+        assert_eq!(citation.data[0][2], "10");
+        assert_eq!(citation.data[1][1], "Müller's N1'C");
+        assert_eq!(citation.data[1][2], "20");
+        assert_eq!(
+            optional_scalar(block, "cell", "length_a").as_deref(),
+            Some("12.5")
+        );
+        assert_eq!(
+            optional_scalar(block, "cell", "length_b").as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn test_cif_atom_collection_keeps_occupancy_and_b_factor() {
+        let content = atom_site_cif(
+            "ATOM 1 C CA CA ALA ALA A A 1 1 1 . 1.0 2.0 3.0 0.5 10.0 1\n\
+             ATOM 2 C CB CB ALA ALA A A 1 1 1 . 4.0 5.0 6.0 1.0 20.0 1",
+        );
+        let ac = CIFFile::new(content)
+            .unwrap()
+            .parse_to_atom_collection()
+            .unwrap();
+        assert_eq!(ac.get_occupancies(), Some(&[0.5, 1.0][..]));
+        assert_eq!(ac.get_b_factors(), Some(&[10.0, 20.0][..]));
     }
 
     #[test]

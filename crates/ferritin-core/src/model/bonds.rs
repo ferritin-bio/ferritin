@@ -129,6 +129,12 @@ pub(crate) fn infer_bonds_from_residue_templates(
     let n_atoms = atoms.len();
     let n_residues = residues.len();
     let aa_bond_info = get_bonds_canonical20();
+    // Atoms in different alternate conformations (alt_loc 'A' vs 'B') never bond;
+    // an atom without an alt_loc is shared by every conformation.
+    let same_conformer = |i: usize, j: usize| match (atoms.alt_loc[i], atoms.alt_loc[j]) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
 
     let mut atom_a = Vec::new();
     let mut atom_b = Vec::new();
@@ -148,6 +154,9 @@ pub(crate) fn infer_bonds_from_residue_templates(
                     .collect();
                 for &i in &indices1 {
                     for &j in &indices2 {
+                        if !same_conformer(i, j) {
+                            continue;
+                        }
                         atom_a.push(i as u32);
                         atom_b.push(j as u32);
                         order.push(bond_order as u8);
@@ -179,12 +188,14 @@ pub(crate) fn infer_bonds_from_residue_templates(
         }
         let curr_range = atom_to_residue.segment(res_idx);
         let next_range = atom_to_residue.segment(next_idx);
-        let c_idx = curr_range.clone().find(|&i| atoms.atom_name[i] == "C");
-        let n_idx = next_range.clone().find(|&i| atoms.atom_name[i] == "N");
-        if let (Some(c), Some(n)) = (c_idx, n_idx) {
-            atom_a.push(c as u32);
-            atom_b.push(n as u32);
-            order.push(1);
+        for c in curr_range.filter(|&i| atoms.atom_name[i] == "C") {
+            for n in next_range.clone().filter(|&i| atoms.atom_name[i] == "N") {
+                if same_conformer(c, n) {
+                    atom_a.push(c as u32);
+                    atom_b.push(n as u32);
+                    order.push(1);
+                }
+            }
         }
     }
 
@@ -194,6 +205,66 @@ pub(crate) fn infer_bonds_from_residue_templates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::info::elements::Element;
+
+    #[test]
+    fn test_inferred_bonds_stay_within_alternate_conformations() {
+        // SER 1: N, CA(A), CA(B), CB(A), CB(B), C(A), C(B); GLY 2: N (shared).
+        let names = ["N", "CA", "CA", "CB", "CB", "C", "C", "N"];
+        let alt_loc = vec![
+            None,
+            Some('A'),
+            Some('B'),
+            Some('A'),
+            Some('B'),
+            Some('A'),
+            Some('B'),
+            None,
+        ];
+        let atoms = AtomsTable {
+            atom_name: names.map(String::from).to_vec(),
+            auth_atom_name: names.map(String::from).to_vec(),
+            element: vec![Element::C; 8],
+            alt_loc,
+            formal_charge: vec![None; 8],
+        };
+        let residues = ResiduesTable {
+            comp_id: vec!["SER".into(), "GLY".into()],
+            auth_comp_id: vec!["SER".into(), "GLY".into()],
+            label_seq_id: vec![1, 2],
+            auth_seq_id: vec![1, 2],
+            ins_code: vec![None, None],
+            group: vec![ResidueGroup::Polymer; 2],
+        };
+        let bonds = infer_bonds_from_residue_templates(
+            &atoms,
+            &residues,
+            &Segmentation::from_offsets(vec![0, 7, 8]),
+            &Segmentation::from_offsets(vec![0, 2]),
+        );
+        let mut pairs: Vec<(u32, u32)> = bonds
+            .atom_a
+            .iter()
+            .zip(&bonds.atom_b)
+            .map(|(&a, &b)| (a.min(b), a.max(b)))
+            .collect();
+        pairs.sort_unstable();
+        // N bonds to both CAs; each conformer's CA-CB and CA-C stay paired;
+        // both conformers' C bond to the shared next N.
+        assert_eq!(
+            pairs,
+            [
+                (0, 1),
+                (0, 2),
+                (1, 3),
+                (1, 5),
+                (2, 4),
+                (2, 6),
+                (5, 7),
+                (6, 7)
+            ]
+        );
+    }
 
     #[test]
     fn test_bonds_from_unsorted_sorted_correctly() {

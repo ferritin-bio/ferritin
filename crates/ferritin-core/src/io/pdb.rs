@@ -66,7 +66,11 @@ impl PDBFile {
 
     /// Create a new [`PDBFile`] from the full text of the file.
     pub fn new_from_string(content: String) -> Result<PDBFile> {
-        let lines = content.lines().map(|x| x.to_string()).collect();
+        // Pad like `read`: trailing blank columns are often trimmed.
+        let lines = content
+            .lines()
+            .map(|line| format!("{:<80}", line))
+            .collect();
         PDBFile::new(lines)
     }
 
@@ -173,6 +177,7 @@ impl PDBFile {
         let mut chain_ids = Vec::with_capacity(size);
         let mut atom_ids = Vec::with_capacity(size);
         let mut ins_codes = Vec::with_capacity(size);
+        let mut alt_locs = Vec::with_capacity(size);
         let mut occupancies = Vec::with_capacity(size);
         let mut b_factors = Vec::with_capacity(size);
 
@@ -194,6 +199,7 @@ impl PDBFile {
             // Parse residue ID
             res_ids.push(parse_number::<i32>(&line[22..26])?);
             ins_codes.push(line[26..27].chars().next().filter(|c| *c != ' '));
+            alt_locs.push(line[16..17].chars().next().filter(|c| *c != ' '));
             occupancies.push(line[54..60].trim().parse::<f32>().ok());
             b_factors.push(line[60..66].trim().parse::<f32>().ok());
 
@@ -207,22 +213,14 @@ impl PDBFile {
             atom_names.push(line[12..16].trim().to_string());
 
             // Parse element
-            let element_str = line[76..78].trim();
-            let element = if element_str.is_empty() {
-                let atom_name = line[12..16].trim();
-                if !atom_name.is_empty() {
-                    let first_char = atom_name.chars().next().unwrap();
-                    if first_char.is_alphabetic() && !first_char.is_numeric() {
-                        Element::from_symbol(first_char.to_string()).unwrap()
-                    } else {
-                        Element::H // todo: fix
-                    }
-                } else {
-                    Element::H // todo: fix
-                }
-            } else {
-                Element::from_symbol(element_str).unwrap()
-            };
+            // Fall back to the atom name's first letter when the element column is
+            // blank or not a known symbol (e.g. `D` for deuterium), as the CIF reader does.
+            let element = Element::from_symbol(line[76..78].trim())
+                .or_else(|| {
+                    let first = line[12..16].trim().chars().find(|c| c.is_alphabetic())?;
+                    Element::from_symbol(first.to_string())
+                })
+                .unwrap_or(Element::H);
             elements.push(element);
 
             // Parse atom ID
@@ -242,7 +240,8 @@ impl PDBFile {
             chain_ids,
             bonds_option,
         )
-        .with_ins_codes(ins_codes);
+        .with_ins_codes(ins_codes)
+        .with_alt_locs(alt_locs);
         // Attach a column only when every atom has a value; blank columns stay `None`.
         if let Some(values) = occupancies.into_iter().collect::<Option<Vec<f32>>>() {
             atom_collection = atom_collection.with_occupancy(values);
@@ -400,7 +399,7 @@ impl PDBFile {
 fn atom_record(atom_collection: &AtomCollection, i: usize) -> String {
     let coord = atom_collection.get_coord(i);
     format!(
-        "{:6}{:>5} {:4} {:>3} {:1}{:>4}{:1}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  ",
+        "{:6}{:>5} {:4}{:1}{:>3} {:1}{:>4}{:1}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  ",
         if atom_collection.get_is_hetero(i) {
             "HETATM"
         } else {
@@ -411,6 +410,7 @@ fn atom_record(atom_collection: &AtomCollection, i: usize) -> String {
             atom_collection.get_atom_name(i),
             atom_collection.get_element(i)
         ),
+        atom_collection.get_alt_loc(i).unwrap_or(' '),
         atom_collection.get_res_name(i),
         atom_collection.get_chain_id(i),
         atom_collection.get_res_id(i),
@@ -481,6 +481,49 @@ mod tests {
                 .map(|c| c.chain_id().to_string())
                 .collect::<Vec<_>>(),
             ["A", "B", "C", "B", "C", "A", "B", "C"]
+        );
+    }
+
+    #[test]
+    fn test_pdb_string_trimmed_lines_unknown_element_and_alt_locs() {
+        // Lines are trimmed short of 80 columns; the last atom's element is `D`.
+        // SER 1 has two CA conformers, A and B.
+        let text = "\
+ATOM      1  N   SER A   1       0.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA ASER A   1       1.458   0.000   0.000  0.50 11.00           C
+ATOM      3  CA BSER A   1       1.400   0.300   0.000  0.50 12.00           C
+ATOM      4  C  ASER A   1       2.009   1.420   0.000  0.50 13.00           C
+ATOM      5  C  BSER A   1       2.000   1.600   0.300  0.50 14.00           C
+ATOM      6  D   SER A   1       0.000   1.000   0.000  1.00 15.00           D";
+        let mut ac = crate::load_structure_from_string(text, "pdb").unwrap();
+        assert_eq!(ac.get_size(), 6);
+        assert_eq!(ac.get_alt_loc(1), Some('A'));
+        assert_eq!(ac.get_alt_loc(2), Some('B'));
+        assert_eq!(ac.get_b_factors().unwrap()[5], 15.0);
+
+        ac = ac.filter(&[true; 6]);
+        let mut pairs: Vec<(i32, i32)> = ac
+            .get_bonds()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                let (x, y) = b.get_atom_indices();
+                (x.min(y), x.max(y))
+            })
+            .collect();
+        pairs.sort_unstable();
+        // N bonds to both CA conformers; each CA bonds only to its own C.
+        assert!(
+            pairs.contains(&(0, 1)) && pairs.contains(&(0, 2)),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.contains(&(1, 3)) && pairs.contains(&(2, 4)),
+            "{pairs:?}"
+        );
+        assert!(
+            !pairs.contains(&(1, 4)) && !pairs.contains(&(2, 3)),
+            "{pairs:?}"
         );
     }
 
