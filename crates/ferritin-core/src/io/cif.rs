@@ -221,7 +221,8 @@ impl CIFFile {
             .get("atom_site")
             .ok_or_else(|| CIFError::InvalidFile("No atom_site category found".to_string()))?;
 
-        let size = atom_category.data.len();
+        let rows = first_model_rows(atom_category)?;
+        let size = rows.len();
         let mut coords = Vec::with_capacity(size);
         let mut res_ids = Vec::with_capacity(size);
         let mut res_names = Vec::with_capacity(size);
@@ -280,7 +281,7 @@ impl CIFFile {
         let mut b_factors = Vec::with_capacity(size);
 
         // Parse data rows
-        for row in &atom_category.data {
+        for row in rows {
             // Skip rows with less data than expected
             if row.len() <= x_col || row.len() <= y_col || row.len() <= z_col {
                 continue;
@@ -373,7 +374,7 @@ impl CIFFile {
         let bonds_option = if bonds.is_empty() { None } else { Some(bonds) };
 
         let mut atom_collection = AtomCollection::new(
-            size,
+            coords.len(),
             coords,
             res_ids,
             res_names,
@@ -410,7 +411,6 @@ impl CIFFile {
             .ok_or_else(|| CIFError::InvalidFile("No atom_site category found".to_string()))?;
 
         // Get column indices
-        let model_num_col = atom_category.get_column_index("pdbx_PDB_model_num");
         let x_col = atom_category
             .get_column_index("Cartn_x")
             .ok_or_else(|| CIFError::InvalidFile("Missing atom_site.Cartn_x column".to_string()))?;
@@ -452,43 +452,7 @@ impl CIFFile {
         let b_iso_col = atom_category.get_column_index("B_iso_or_equiv");
         let formal_charge_col = atom_category.get_column_index("pdbx_formal_charge");
 
-        // Select the lowest model number actually present; model numbering is
-        // not required to begin at one.
-        let mut first_model_num = 1;
-        if let Some(col) = model_num_col {
-            first_model_num = atom_category
-                .data
-                .iter()
-                .map(|row| {
-                    row.get(col)
-                        .ok_or_else(|| CIFError::InvalidFile("Missing model number".to_string()))?
-                        .parse::<i32>()
-                        .map_err(|_| {
-                            CIFError::InvalidFile(format!("Invalid model number: {}", row[col]))
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .min()
-                .ok_or_else(|| CIFError::InvalidFile("No atoms found".to_string()))?;
-        }
-
-        // Filter to first model only.
-        let first_model_rows: Vec<&Vec<CompactString>> = atom_category
-            .data
-            .iter()
-            .filter(|row| {
-                if let Some(col) = model_num_col {
-                    if col < row.len() {
-                        row[col].parse::<i32>().expect("model numbers validated") == first_model_num
-                    } else {
-                        true
-                    }
-                } else {
-                    true
-                }
-            })
-            .collect();
+        let first_model_rows = first_model_rows(atom_category)?;
 
         let n_atoms = first_model_rows.len();
         if n_atoms == 0 {
@@ -1240,6 +1204,34 @@ impl CIFFile {
     }
 }
 
+/// Rows of `atom_site` in the lowest-numbered model; model numbering is not
+/// required to begin at one. Without `pdbx_PDB_model_num`, every row.
+fn first_model_rows(atom_category: &CIFCategory) -> Result<Vec<&Vec<CompactString>>, CIFError> {
+    let Some(col) = atom_category.get_column_index("pdbx_PDB_model_num") else {
+        return Ok(atom_category.data.iter().collect());
+    };
+    let model_nums = atom_category
+        .data
+        .iter()
+        .map(|row| {
+            let value = row
+                .get(col)
+                .ok_or_else(|| CIFError::InvalidFile("Missing model number".to_string()))?;
+            value
+                .parse::<i32>()
+                .map_err(|_| CIFError::InvalidFile(format!("Invalid model number: {value}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = model_nums.iter().copied().min();
+    Ok(atom_category
+        .data
+        .iter()
+        .zip(model_nums)
+        .filter(|&(_, num)| Some(num) == first)
+        .map(|(row, _)| row)
+        .collect())
+}
+
 fn validate_canonical_residue_order(
     chain_ids: &[String],
     auth_seq_ids: &[i32],
@@ -1929,6 +1921,11 @@ mod tests {
 
         // parse_to_model should return only the first model
         assert_eq!(model.n_atoms(), 1231);
+
+        // The flat AtomCollection reader takes the same first model.
+        let ac = cif.parse_to_atom_collection().unwrap();
+        assert_eq!(ac.get_size(), 1231);
+        assert_eq!(ac.get_coords(), &model.coords_as_slice());
     }
 
     #[test]

@@ -166,7 +166,18 @@ impl PDBFile {
         &self,
         // model: Option<isize>,
     ) -> Result<AtomCollection, PDBError> {
-        let atom_line_i = self.atom_line_i.clone();
+        // Only the first model: atoms before the first ENDMDL (all atoms if none).
+        let first_model_end = self
+            .lines
+            .iter()
+            .position(|line| line.starts_with("ENDMDL"))
+            .unwrap_or(self.lines.len());
+        let atom_line_i: Vec<usize> = self
+            .atom_line_i
+            .iter()
+            .copied()
+            .take_while(|&i| i < first_model_end)
+            .collect();
         let size = atom_line_i.len();
         let mut coords = Vec::with_capacity(size);
         let mut res_ids = Vec::with_capacity(size);
@@ -482,6 +493,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "B", "C", "B", "C", "A", "B", "C"]
         );
+    }
+
+    #[test]
+    fn test_pdb_multimodel_reads_first_model_only() {
+        let text = "\
+MODEL        1
+ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA  GLY A   1       1.458   0.000   0.000  1.00 10.00           C
+ENDMDL
+MODEL        2
+ATOM      1  N   GLY A   1       5.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA  GLY A   1       6.458   0.000   0.000  1.00 10.00           C
+ENDMDL
+END";
+        let ac = crate::load_structure_from_string(text, "pdb").unwrap();
+        assert_eq!(ac.get_size(), 2);
+        assert_eq!(ac.get_coord(0), &[0.0, 0.0, 0.0]);
+        assert_eq!(ac.iter_residues().count(), 1);
     }
 
     #[test]
