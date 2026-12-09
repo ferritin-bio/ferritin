@@ -36,6 +36,8 @@ pub struct AtomCollection {
     res_ids: Vec<i32>,
     // Per-atom insertion code (e.g. `Some('A')` for residue 100A); part of the residue key.
     ins_codes: Vec<Option<char>>,
+    // Per-atom alternate-location indicator; atoms in different conformers never bond.
+    alt_locs: Vec<Option<char>>,
     // Residue/atom/chain names are short (≤5 chars) and highly repetitive across
     // atoms, so they are stored as `CompactString` (24 bytes, inline — no heap
     // allocation for these lengths) rather than `String` (heap alloc per atom).
@@ -99,6 +101,7 @@ impl AtomCollection {
             coords,
             res_ids,
             ins_codes: vec![None; size],
+            alt_locs: vec![None; size],
             res_names,
             is_hetero,
             elements,
@@ -133,6 +136,32 @@ impl AtomCollection {
 
     pub fn get_ins_code(&self, idx: usize) -> Option<char> {
         self.ins_codes[idx]
+    }
+
+    /// Attach per-atom alternate-location indicators (e.g. `Some('A')`).
+    ///
+    /// # Panics
+    /// Panics if `values.len() != self.get_size()`.
+    pub fn with_alt_locs(mut self, values: Vec<Option<char>>) -> Self {
+        assert_eq!(
+            values.len(),
+            self.size,
+            "alt_locs length must equal atom count"
+        );
+        self.alt_locs = values;
+        self
+    }
+
+    pub fn get_alt_loc(&self, idx: usize) -> Option<char> {
+        self.alt_locs[idx]
+    }
+
+    /// Whether atoms `i` and `j` can coexist: same conformer, or one is shared.
+    fn same_conformer(&self, i: usize, j: usize) -> bool {
+        match (self.alt_locs[i], self.alt_locs[j]) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
     }
 
     /// Attach per-atom B-factor (crystallographic) or pLDDT confidence values.
@@ -232,7 +261,9 @@ impl AtomCollection {
                         .collect();
                     for &i in &atom_indices1 {
                         for &j in &atom_indices2 {
-                            bonds.push(Bond::new(i as i32, j as i32, bond_type));
+                            if self.same_conformer(i, j) {
+                                bonds.push(Bond::new(i as i32, j as i32, bond_type));
+                            }
                         }
                     }
                 }
@@ -251,14 +282,16 @@ impl AtomCollection {
                 continue;
             }
             let next_end_i = residue_starts.get(res_i + 2).copied().unwrap_or(n_atoms);
-            let c_idx = (curr_start_i..next_start_i).find(|&i| self.atom_names[i] == "C");
-            let n_idx = (next_start_i..next_end_i).find(|&i| self.atom_names[i] == "N");
-            // Without label_seq_id, a chain break (unmodeled residues) is only visible as a
-            // C–N distance far beyond a peptide bond (~1.33 Å).
-            if let (Some(c), Some(n)) = (c_idx, n_idx)
-                && squared_distance(&self.coords[c], &self.coords[n]) <= MAX_PEPTIDE_BOND_SQ
-            {
-                bonds.push(Bond::new(c as i32, n as i32, BondOrder::Single));
+            for c in (curr_start_i..next_start_i).filter(|&i| self.atom_names[i] == "C") {
+                for n in (next_start_i..next_end_i).filter(|&i| self.atom_names[i] == "N") {
+                    // Without label_seq_id, a chain break (unmodeled residues) is only
+                    // visible as a C–N distance far beyond a peptide bond (~1.33 Å).
+                    if self.same_conformer(c, n)
+                        && squared_distance(&self.coords[c], &self.coords[n]) <= MAX_PEPTIDE_BOND_SQ
+                    {
+                        bonds.push(Bond::new(c as i32, n as i32, BondOrder::Single));
+                    }
+                }
             }
         }
         self.bonds = Some(bonds);
@@ -406,7 +439,8 @@ impl AtomCollection {
         let mut filtered = AtomCollection::from_compact(
             next, coords, res_ids, res_names, is_hetero, elements, atom_names, chain_ids, bonds,
         )
-        .with_ins_codes(selected.iter().map(|&i| self.ins_codes[i]).collect());
+        .with_ins_codes(selected.iter().map(|&i| self.ins_codes[i]).collect())
+        .with_alt_locs(selected.iter().map(|&i| self.alt_locs[i]).collect());
         if let Some(values) = &self.b_factor {
             filtered.b_factor = Some(selected.iter().map(|&i| values[i]).collect());
         }
@@ -527,7 +561,7 @@ impl AtomCollection {
             atom_name: self.atom_names.iter().map(|s| s.to_string()).collect(),
             auth_atom_name: self.atom_names.iter().map(|s| s.to_string()).collect(),
             element: self.elements.clone(),
-            alt_loc: vec![None; n_atoms],
+            alt_loc: self.alt_locs.clone(),
             formal_charge: vec![None; n_atoms],
         };
 
@@ -689,7 +723,8 @@ impl From<&Model> for AtomCollection {
         let mut ac = AtomCollection::from_compact(
             n_atoms, coords, res_ids, res_names, is_hetero, elements, atom_names, chain_ids, bonds,
         )
-        .with_ins_codes(ins_codes);
+        .with_ins_codes(ins_codes)
+        .with_alt_locs(hierarchy.atoms.alt_loc.clone());
 
         // Predicted structures (AlphaFold/ESM3) carry per-atom confidence rather than a
         // crystallographic B-factor; viz themes read both from the same slot, so prefer
