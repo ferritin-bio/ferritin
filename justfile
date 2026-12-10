@@ -31,6 +31,18 @@ test:
 test-full:
     cargo test -- --include-ignored
 
+# Fuzz a ferritin-core parser (parse_cif or parse_pdb). Needs nightly and
+# `cargo install cargo-fuzz`. Crashes are written to crates/ferritin-core/fuzz/artifacts/.
+fuzz target="parse_cif" seconds="600": fuzz-seeds
+    cargo +nightly fuzz run --fuzz-dir crates/ferritin-core/fuzz -O {{target}} -- \
+        -max_len=40000 -max_total_time={{seconds}} \
+        -dict=crates/ferritin-core/fuzz/{{ if target == "parse_cif" { "cif" } else { "pdb" } }}.dict
+
+# Seed the fuzz corpora from the test structures (adds files; never deletes).
+fuzz-seeds:
+    cd crates/ferritin-core/fuzz && python3 make_seeds.py ../../ferritin-test-data/data/structures \
+        corpus/parse_cif corpus/parse_pdb
+
 amplify:
     cargo run --example amplify
 
