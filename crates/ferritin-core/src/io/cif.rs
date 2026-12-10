@@ -1782,7 +1782,10 @@ fn tokenize(content: &str) -> Result<Vec<Token<'_>>, CIFError> {
                 Token::Tag(word)
             } else if word.eq_ignore_ascii_case("loop_") {
                 Token::Loop
-            } else if word.len() >= 5 && word[..5].eq_ignore_ascii_case("data_") {
+            } else if word
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data_"))
+            {
                 Token::Data(&word[5..])
             } else if word == "." || word == "?" {
                 Token::Value(CompactString::default())
@@ -1997,7 +2000,7 @@ mod tests {
             "data_x\nloop_\n_citation.id\n_citation.title\n_citation.page\n\
              1\n;First line\nsecond line\n;\n10\n\
              2 'Müller's N1'C' 20\n\
-             _cell.length_a 12.5\n_cell.length_b\n;b\n;\n"
+             _cell.length_a 12.5\n_cell.length_b\n;b\n;\n_cell.note abcd\u{7bd}\n"
                 .to_string(),
         )
         .unwrap();
@@ -2015,6 +2018,11 @@ mod tests {
         assert_eq!(
             optional_scalar(block, "cell", "length_b").as_deref(),
             Some("b")
+        );
+        // A multibyte character straddling byte 5 is not a `data_` prefix.
+        assert_eq!(
+            optional_scalar(block, "cell", "note").as_deref(),
+            Some("abcd\u{7bd}")
         );
     }
 
