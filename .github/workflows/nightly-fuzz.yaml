@@ -27,6 +27,9 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
   FUZZ_DIR: crates/ferritin-core/fuzz
+  # The prebuilt cargo-fuzz is a musl binary and would otherwise default to a
+  # musl target, which has no sanitizer support.
+  FUZZ_TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   fuzz:
@@ -74,13 +77,13 @@ jobs:
         env:
           SECONDS_BUDGET: ${{ github.event_name == 'schedule' && '1800' || github.event_name == 'workflow_dispatch' && inputs.seconds || '120' }}
         run: |
-          cargo fuzz run --fuzz-dir "$FUZZ_DIR" -O ${{ matrix.target }} -- \
+          cargo fuzz run --fuzz-dir "$FUZZ_DIR" --target "$FUZZ_TARGET" -O ${{ matrix.target }} -- \
             -max_len=40000 -max_total_time="$SECONDS_BUDGET" -fork="$(nproc)" \
             -dict="$FUZZ_DIR/${{ matrix.dict }}"
 
       - name: Minimize corpus
         # Keeps the cached corpus small; only inputs that add coverage survive.
-        run: cargo fuzz cmin --fuzz-dir "$FUZZ_DIR" -O ${{ matrix.target }} -- -max_len=40000
+        run: cargo fuzz cmin --fuzz-dir "$FUZZ_DIR" --target "$FUZZ_TARGET" -O ${{ matrix.target }} -- -max_len=40000
 
       - name: Upload crashing inputs
         if: failure()
