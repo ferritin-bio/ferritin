@@ -1,0 +1,30 @@
+[package]
+name = "ferritin-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ferritin-core = { path = ".." }
+
+# Not part of the main workspace: cargo-fuzz builds it with nightly.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "parse_cif"
+path = "fuzz_targets/parse_cif.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_pdb"
+path = "fuzz_targets/parse_pdb.rs"
+test = false
+doc = false
+bench = false

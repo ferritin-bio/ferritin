@@ -270,7 +270,7 @@ impl AtomCollection {
             }
         }
         // Backbone C→N peptide bonds between consecutive residues on the same chain
-        for res_i in 0..residue_starts.len() - 1 {
+        for res_i in 0..residue_starts.len().saturating_sub(1) {
             let curr_start_i = residue_starts[res_i];
             let next_start_i = residue_starts[res_i + 1];
             // Skip if these residues are on different chains
@@ -338,7 +338,8 @@ impl AtomCollection {
     /// A new residue starts, either when the chain ID, residue ID,
     /// insertion code or residue name changes from one to the next atom.
     fn get_residue_starts(&self) -> Vec<usize> {
-        let mut starts = vec![0];
+        // An empty collection has no residues, not one empty residue at 0.
+        let mut starts = if self.size == 0 { vec![] } else { vec![0] };
 
         starts.extend(
             izip!(
@@ -358,7 +359,7 @@ impl AtomCollection {
     }
     /// A new chain starts when the chain ID changes from one atom to the next.
     fn get_chain_starts(&self) -> Vec<usize> {
-        let mut starts = vec![0];
+        let mut starts = if self.size == 0 { vec![] } else { vec![0] };
         starts.extend(
             self.chain_ids
                 .iter()
@@ -973,6 +974,30 @@ mod tests {
             chain_ids,
             Some(bonds),
         )
+    }
+
+    #[test]
+    fn test_empty_collection_has_no_residues_or_chains() {
+        let mut ac = AtomCollection::new(
+            0,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        ac.connect_via_residue_names();
+        assert_eq!(ac.get_bonds().map(Vec::len), Some(0));
+        assert_eq!(ac.iter_residues().count(), 0);
+        assert_eq!(ac.iter_chains().count(), 0);
+        let model = ac.to_model();
+        assert_eq!(
+            (model.n_atoms(), model.n_residues(), model.n_chains()),
+            (0, 0, 0)
+        );
     }
 
     #[test]

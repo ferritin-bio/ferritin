@@ -126,7 +126,11 @@ impl PDBFile {
             .lines
             .iter()
             .filter(|line| line.starts_with(&remark_string))
-            .map(|line| line[CONTENT_START_COLUMN..].to_owned())
+            .map(|line| {
+                line.get(CONTENT_START_COLUMN..)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect();
         match remark_lines.len() {
             0 => Ok(None),
@@ -145,9 +149,7 @@ impl PDBFile {
     pub fn parse_box(&self) -> Result<Option<(f32, f32, f32, f32, f32, f32)>, PDBError> {
         for line in self.lines.iter() {
             if line.starts_with("CRYST1") {
-                if line.len() < 80 {
-                    return Err(PDBError::InvalidFile("Line is too short".to_string()));
-                }
+                check_record(line)?;
                 let len_a = parse_number(&line[6..15])?;
                 let len_b = parse_number(&line[15..24])?;
                 let len_c = parse_number(&line[24..33])?;
@@ -194,9 +196,7 @@ impl PDBFile {
 
         for &line_i in &atom_line_i {
             let line = &self.lines[line_i];
-            if line.len() < 80 {
-                return Err(PDBError::InvalidFile("Line is too short".to_string()));
-            }
+            check_record(line)?;
 
             // Parse coordinates
             let x = parse_float_from_string(line, 30, 38)?;
@@ -272,7 +272,7 @@ impl PDBFile {
         }
         let mut bonds: Vec<Bond> = Vec::new();
         for line in self.lines.iter() {
-            if line.starts_with("CONECT") && line.len() >= 16 {
+            if line.starts_with("CONECT") && line.len() >= 16 && line.is_ascii() {
                 // Extract ID of center atom
                 if let Ok(center_id) = parse_number::<i32>(&line[6..11])
                     && let Some(&center_index) = atom_id_to_index.get(&center_id)
@@ -405,6 +405,21 @@ impl PDBFile {
     }
 }
 
+/// Check that a fixed-column record can be sliced by byte column: PDB records are
+/// ASCII, and a multibyte character would split a column boundary.
+fn check_record(line: &str) -> Result<(), PDBError> {
+    if line.len() < 80 {
+        return Err(PDBError::InvalidFile("Line is too short".to_string()));
+    }
+    if !line.is_ascii() {
+        return Err(PDBError::InvalidFile(format!(
+            "Record contains non-ASCII characters: {}",
+            line.trim_end()
+        )));
+    }
+    Ok(())
+}
+
 /// Format atom `i` as an 80-column ATOM/HETATM record. Occupancy and B-factor fall
 /// back to 1.00 and 0.00 when the collection does not carry them.
 fn atom_record(atom_collection: &AtomCollection, i: usize) -> String {
@@ -493,6 +508,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "B", "C", "B", "C", "A", "B", "C"]
         );
+    }
+
+    #[test]
+    fn test_pdb_rejects_non_ascii_records() {
+        // '߾' is two bytes and straddles the alt_loc column (byte 16).
+        let text = "ATOM      1  N߾THR A   1      16.885  14.078   3.427  0.82  4.89           N";
+        let Err(err) = crate::load_structure_from_string(text, "pdb") else {
+            panic!("non-ASCII record was accepted");
+        };
+        assert!(format!("{err:#}").contains("non-ASCII"), "{err:#}");
     }
 
     #[test]

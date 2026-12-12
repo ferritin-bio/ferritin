@@ -1,0 +1,94 @@
+name: Nightly Fuzz
+
+# Fuzzes the ferritin-core PDB and mmCIF readers (crates/ferritin-core/fuzz).
+# Nightly runs fuzz each target for 30 minutes and keep the corpus in the
+# Actions cache, so every night continues from the previous one. Pull requests
+# that touch the readers get a 2-minute smoke run. A crash fails the job and
+# uploads the crashing input as an artifact; reproduce it locally with
+#   cargo +nightly fuzz run --fuzz-dir crates/ferritin-core/fuzz <target> <file>
+on:
+  schedule:
+    # 07:00 UTC daily, after Nightly Parity starts
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each target
+        default: "600"
+  pull_request:
+    paths:
+      - crates/ferritin-core/src/io/**
+      - crates/ferritin-core/src/atomcollection.rs
+      - crates/ferritin-core/src/model/**
+      - crates/ferritin-core/fuzz/**
+      - .github/workflows/nightly-fuzz.yaml
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  FUZZ_DIR: crates/ferritin-core/fuzz
+  # The prebuilt cargo-fuzz is a musl binary and would otherwise default to a
+  # musl target, which has no sanitizer support.
+  FUZZ_TARGET: x86_64-unknown-linux-gnu
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: parse_cif
+            dict: cif.dict
+          - target: parse_pdb
+            dict: pdb.dict
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Configure cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.FUZZ_DIR }} -> target
+
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.FUZZ_DIR }}/corpus/${{ matrix.target }}
+          # A new key per run saves the grown corpus; restore-keys loads the latest.
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Seed corpus from test structures
+        working-directory: ${{ env.FUZZ_DIR }}
+        run: python3 make_seeds.py ../../ferritin-test-data/data/structures corpus/parse_cif corpus/parse_pdb
+
+      - name: Fuzz
+        env:
+          SECONDS_BUDGET: ${{ github.event_name == 'schedule' && '1800' || github.event_name == 'workflow_dispatch' && inputs.seconds || '120' }}
+        run: |
+          cargo fuzz run --fuzz-dir "$FUZZ_DIR" --target "$FUZZ_TARGET" -O ${{ matrix.target }} -- \
+            -max_len=40000 -max_total_time="$SECONDS_BUDGET" -fork="$(nproc)" \
+            -dict="$FUZZ_DIR/${{ matrix.dict }}"
+
+      - name: Minimize corpus
+        # Keeps the cached corpus small; only inputs that add coverage survive.
+        run: cargo fuzz cmin --fuzz-dir "$FUZZ_DIR" --target "$FUZZ_TARGET" -O ${{ matrix.target }} -- -max_len=40000
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: ${{ env.FUZZ_DIR }}/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
